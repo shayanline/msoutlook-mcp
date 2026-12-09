@@ -3,16 +3,19 @@
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { createRequire } from 'node:module';
 import { registerAuthTools } from './tools/auth-tools.js';
 import { registerMailTools } from './tools/mail-tools.js';
 import { registerCalendarTools } from './tools/calendar-tools.js';
 import { registerContactTools } from './tools/contact-tools.js';
 import { registerDirectoryTools } from './tools/directory-tools.js';
 
+const { name, version } = createRequire(import.meta.url)('../package.json') as { name: string; version: string };
+
 export function createServer(): McpServer {
   const server = new McpServer({
-    name: 'msoutlook-mcp',
-    version: '0.3.0',
+    name,
+    version,
   });
 
   registerAuthTools(server);

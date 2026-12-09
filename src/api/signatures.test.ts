@@ -9,7 +9,7 @@ import { logger } from '../utils/logger.js';
 
 const mCloudGet = vi.mocked(owaCloudSettingsGet);
 
-beforeEach(() => vi.clearAllMocks());
+beforeEach(() => vi.resetAllMocks());
 
 describe('applyOutlookSignature', () => {
   it('appends the selected new HTML signature unchanged', async () => {
@@ -37,6 +37,30 @@ describe('applyOutlookSignature', () => {
     );
   });
 
+  it.each([
+    ['new', 'HTML', 'SDT', 'Hello<br><br><div>Sam</div>'],
+    ['reply', 'HTML', 'ReplySDT', 'Hello<br><br><div>Sam</div>'],
+    ['new', 'Text', 'SDT', 'Hello\n\nRegards\nSam'],
+    ['reply', 'Text', 'ReplySDT', 'Hello\n\nRegards\nSam'],
+  ] as const)('resolves mixed case settings for %s messages in %s format', async (kind, format, defaultName, expected) => {
+    mCloudGet
+      .mockResolvedValueOnce([
+        { name: 'signaturehtml', value: 'SDT' },
+        { name: 'signaturetxt', value: 'SDT' },
+        { name: 'Roaming_Reply_Signature', value: ' ReplySDT ' },
+        { name: 'Roaming_New_Signature', value: ' SDT ' },
+      ])
+      .mockResolvedValueOnce([
+        { name: defaultName, secondaryKey: 'htm', value: '<div>Sam</div>' },
+        { name: defaultName, secondaryKey: 'rtf', value: '{\\rtf1 Sam}' },
+        { name: defaultName, secondaryKey: 'txt', value: 'Regards\nSam' },
+      ]);
+
+    await expect(applyOutlookSignature('Hello', kind, format)).resolves.toBe(expected);
+    expect(mCloudGet).toHaveBeenCalledTimes(2);
+    expect(mCloudGet).toHaveBeenNthCalledWith(2, '/settings/account', { settingname: defaultName }, true);
+  });
+
   it('uses the legacy Outlook signature when roaming signatures are unavailable', async () => {
     mCloudGet.mockResolvedValueOnce([
       { name: 'signaturehtml', value: '<div>Legacy signature</div>' },
@@ -46,6 +70,19 @@ describe('applyOutlookSignature', () => {
     await expect(applyOutlookSignature('Hello', 'new', 'HTML')).resolves.toBe(
       'Hello<br><br><div>Legacy signature</div>',
     );
+    expect(mCloudGet).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['HTML', 'Hello<br><br><div>Legacy signature</div>'],
+    ['Text', 'Hello\n\nLegacy signature'],
+  ] as const)('resolves mixed case legacy settings in %s format', async (format, expected) => {
+    mCloudGet.mockResolvedValueOnce([
+      { name: 'SignatureHtml', value: '<div>Legacy signature</div>' },
+      { name: 'SIGNATURETXT', value: 'Legacy signature' },
+    ]);
+
+    await expect(applyOutlookSignature('Hello', 'new', format)).resolves.toBe(expected);
     expect(mCloudGet).toHaveBeenCalledTimes(1);
   });
 

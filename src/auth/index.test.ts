@@ -6,8 +6,10 @@ const mocks = vi.hoisted(() => ({
   clearSession: vi.fn(),
   hasSessionState: vi.fn(),
   isSessionLikelyExpired: vi.fn(),
+  getSessionGeneration: vi.fn(),
   refreshOwaToken: vi.fn(),
   refreshGraphToken: vi.fn(),
+  isTransientRefreshFailure: vi.fn(),
   headlessTokenRefresh: vi.fn(),
   browserLogin: vi.fn(),
 }));
@@ -17,11 +19,13 @@ vi.mock('./session-store.js', () => ({
   clearSession: mocks.clearSession,
   hasSessionState: mocks.hasSessionState,
   isSessionLikelyExpired: mocks.isSessionLikelyExpired,
+  getSessionGeneration: mocks.getSessionGeneration,
 }));
 
 vi.mock('./token-refresh.js', () => ({
   refreshOwaToken: mocks.refreshOwaToken,
   refreshGraphToken: mocks.refreshGraphToken,
+  isTransientRefreshFailure: mocks.isTransientRefreshFailure,
 }));
 
 vi.mock('./browser-login.js', () => ({
@@ -37,6 +41,7 @@ import {
 } from './index.js';
 
 const valid = (over: Record<string, unknown> = {}) => ({
+  sessionId: 'session-1',
   owaToken: 'owa',
   owaTokenExpiry: Date.now() + TOKEN_REFRESH_BUFFER_MS + 60_000,
   refreshToken: 'rt',
@@ -74,15 +79,17 @@ describe('getOwaToken', () => {
     mocks.readTokenCache.mockReturnValue(expiring());
     mocks.refreshOwaToken.mockResolvedValue('fresh-owa');
     expect(await getOwaToken()).toBe('fresh-owa');
+    expect(mocks.refreshOwaToken).toHaveBeenCalledWith('session-1');
   });
 
   it('falls back to headless refresh and returns the new cached token', async () => {
     mocks.readTokenCache
       .mockReturnValueOnce(expiring())
-      .mockReturnValueOnce(valid({ owaToken: 'browser-owa' }));
+      .mockReturnValue(valid({ owaToken: 'browser-owa' }));
     mocks.refreshOwaToken.mockResolvedValue(null);
     mocks.headlessTokenRefresh.mockResolvedValue(true);
     expect(await getOwaToken()).toBe('browser-owa');
+    expect(mocks.headlessTokenRefresh).toHaveBeenCalledWith('session-1');
   });
 
   it('returns null when headless refresh succeeds but cache is empty', async () => {
@@ -99,6 +106,34 @@ describe('getOwaToken', () => {
     mocks.refreshOwaToken.mockResolvedValue(null);
     mocks.headlessTokenRefresh.mockResolvedValue(false);
     expect(await getOwaToken()).toBeNull();
+  });
+
+  it('does not refresh a token with thirty minutes remaining', async () => {
+    mocks.readTokenCache.mockReturnValue(valid({ owaTokenExpiry: Date.now() + 30 * 60_000 }));
+    expect(await getOwaToken()).toBe('owa');
+    expect(mocks.refreshOwaToken).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unexpired token after a transient renewal failure without launching a browser', async () => {
+    mocks.readTokenCache.mockReturnValue(expiring());
+    mocks.refreshOwaToken.mockResolvedValue(null);
+    mocks.isTransientRefreshFailure.mockReturnValue(true);
+    expect(await getOwaToken()).toBe('owa');
+    expect(mocks.headlessTokenRefresh).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse an expired token after a transient failure', async () => {
+    mocks.readTokenCache.mockReturnValue(expiring({ owaTokenExpiry: Date.now() - 1 }));
+    mocks.refreshOwaToken.mockResolvedValue(null);
+    mocks.isTransientRefreshFailure.mockReturnValue(true);
+    expect(await getOwaToken()).toBeNull();
+  });
+
+  it('does not recover a previous session after logout', async () => {
+    mocks.readTokenCache.mockReturnValueOnce(expiring()).mockReturnValue(null);
+    mocks.refreshOwaToken.mockResolvedValue(null);
+    expect(await getOwaToken()).toBeNull();
+    expect(mocks.headlessTokenRefresh).not.toHaveBeenCalled();
   });
 });
 
@@ -121,6 +156,7 @@ describe('getGraphToken', () => {
     mocks.readTokenCache.mockReturnValue(valid());
     mocks.refreshGraphToken.mockResolvedValue('fresh-graph');
     expect(await getGraphToken()).toBe('fresh-graph');
+    expect(mocks.refreshGraphToken).toHaveBeenCalledWith('session-1');
   });
 
   it('refreshes when the graph token is expiring', async () => {
@@ -136,6 +172,13 @@ describe('getGraphToken', () => {
     mocks.readTokenCache.mockReturnValue(valid());
     mocks.refreshGraphToken.mockResolvedValue(null);
     expect(await getGraphToken()).toBeNull();
+  });
+
+  it('keeps an unexpired Graph token after a transient renewal failure', async () => {
+    mocks.readTokenCache.mockReturnValue(valid({ graphToken: 'g', graphTokenExpiry: Date.now() + 60_000 }));
+    mocks.refreshGraphToken.mockResolvedValue(null);
+    mocks.isTransientRefreshFailure.mockReturnValue(true);
+    expect(await getGraphToken()).toBe('g');
   });
 });
 

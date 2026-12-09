@@ -13,15 +13,24 @@
 
 import { logger } from '../utils/logger.js';
 import { OWA_CLIENT_ID, OWA_SCOPE, GRAPH_SCOPE, OWA_BASE } from '../constants.js';
-import { readTokenCache, writeTokenCache, type TokenCache } from './session-store.js';
+import { readTokenCache, updateTokenCache } from './session-store.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Concurrent refresh guards — separate per resource so an OWA refresh doesn't
-// block a Graph refresh (mirrors msteams-mcp's guard, split by scope).
+// Share work per resource and serialize HTTP grants that rotate the same token.
 // ─────────────────────────────────────────────────────────────────────────────
 
-let owaRefreshInProgress = false;
-let graphRefreshInProgress = false;
+type Resource = 'owa' | 'graph';
+type Failure = 'transient' | 'reauth' | 'cancelled' | null;
+const pending: Record<Resource, {
+  session: string | undefined;
+  promise: Promise<string | null>;
+} | null> = { owa: null, graph: null };
+const failures: Record<Resource, Failure> = { owa: null, graph: null };
+let queue: Promise<unknown> = Promise.resolve();
+
+export function isTransientRefreshFailure(resource: Resource): boolean {
+  return failures[resource] === 'transient';
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Core HTTP call
@@ -34,14 +43,20 @@ interface TokenResponse {
   scope?: string;
 }
 
+class RefreshError extends Error {
+  constructor(readonly failure: Exclude<Failure, null>) {
+    super(`Token renewal failed (${failure}).`);
+  }
+}
+
 const REFRESH_TIMEOUT_MS = 10_000;
 
 async function callTokenEndpoint(
   tenantId: string,
   refreshToken: string,
   scope: string,
-): Promise<TokenResponse | null> {
-  const url = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
+): Promise<TokenResponse> {
+  const url = `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`;
 
   const body = new URLSearchParams({
     client_id: OWA_CLIENT_ID,
@@ -66,19 +81,29 @@ async function callTokenEndpoint(
     });
 
     if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      logger.warn(`Token refresh HTTP ${res.status}`, text.slice(0, 200));
-      return null;
+      const error = await res.json().catch(() => ({})) as { error?: string };
+      const transient = res.status === 429 || res.status >= 500
+        || error.error === 'temporarily_unavailable' || error.error === 'server_error';
+      logger.warn(`Token refresh HTTP ${res.status}`);
+      throw new RefreshError(transient ? 'transient' : 'reauth');
     }
 
-    return await res.json() as TokenResponse;
+    const response = await res.json() as TokenResponse;
+    if (typeof response.access_token !== 'string' || !response.access_token
+      || !Number.isFinite(response.expires_in) || response.expires_in <= 0
+      || !Number.isFinite(new Date(Date.now() + response.expires_in * 1000).getTime())
+      || (response.refresh_token !== undefined && typeof response.refresh_token !== 'string')) {
+      throw new RefreshError('transient');
+    }
+    return response;
   } catch (err) {
+    if (err instanceof RefreshError) throw err;
     if (err instanceof Error && err.name === 'AbortError') {
       logger.warn('Token refresh request timed out');
     } else {
       logger.warn('Token refresh network error', err instanceof Error ? err.message : String(err));
     }
-    return null;
+    throw new RefreshError('transient');
   } finally {
     clearTimeout(timer);
   }
@@ -91,67 +116,58 @@ async function callTokenEndpoint(
 /**
  * Refresh the OWA access token via HTTP.
  * Returns the new access token on success, null on failure.
- * Prevents concurrent refresh races with module-level guard.
+ * Concurrent callers await the same renewal.
  */
-export async function refreshOwaToken(): Promise<string | null> {
-  if (owaRefreshInProgress) {
-    logger.debug('OWA token refresh already in progress');
-    return null;
-  }
-
-  const cache = readTokenCache();
-  if (!cache?.refreshToken || !cache.tenantId) {
-    logger.debug('No refresh token or tenant ID cached');
-    return null;
-  }
-
-  owaRefreshInProgress = true;
-  try {
-    logger.debug('Refreshing OWA access token via HTTP');
-    const response = await callTokenEndpoint(cache.tenantId, cache.refreshToken, OWA_SCOPE);
-    if (!response) return null;
-
-    const updated: TokenCache = {
-      ...cache,
-      owaToken: response.access_token,
-      owaTokenExpiry: Date.now() + response.expires_in * 1000,
-      refreshToken: response.refresh_token ?? cache.refreshToken,
-      extractedAt: Date.now(),
-    };
-    writeTokenCache(updated);
-    logger.info('OWA token refreshed successfully');
-    return response.access_token;
-  } finally {
-    owaRefreshInProgress = false;
-  }
+export async function refreshOwaToken(expectedSession?: string): Promise<string | null> {
+  return refresh('owa', expectedSession);
 }
 
 /**
  * Refresh the Graph access token via HTTP.
  */
-export async function refreshGraphToken(): Promise<string | null> {
-  if (graphRefreshInProgress) return null;
+export async function refreshGraphToken(expectedSession?: string): Promise<string | null> {
+  return refresh('graph', expectedSession);
+}
 
-  const cache = readTokenCache();
-  if (!cache?.refreshToken || !cache.tenantId) return null;
-
-  graphRefreshInProgress = true;
-  try {
-    logger.debug('Refreshing Graph access token via HTTP');
-    const response = await callTokenEndpoint(cache.tenantId, cache.refreshToken, GRAPH_SCOPE);
-    if (!response) return null;
-
-    const updated: TokenCache = {
-      ...cache,
-      graphToken: response.access_token,
-      graphTokenExpiry: Date.now() + response.expires_in * 1000,
-      refreshToken: response.refresh_token ?? cache.refreshToken,
-      extractedAt: Date.now(),
-    };
-    writeTokenCache(updated);
-    logger.info('Graph token refreshed successfully');
-    return response.access_token;
-  } finally {
-    graphRefreshInProgress = false;
+function refresh(resource: Resource, session?: string): Promise<string | null> {
+  const expectedSession = session ?? readTokenCache()?.sessionId;
+  const active = pending[resource];
+  if (active) {
+    return active.session === expectedSession ? active.promise
+      : active.promise.then(() => refresh(resource, expectedSession));
   }
+  const task = queue.then(async () => {
+    failures[resource] = null;
+    const cache = readTokenCache();
+    if (!cache?.refreshToken || !expectedSession || cache.sessionId !== expectedSession) {
+      failures[resource] = 'cancelled';
+      return null;
+    }
+    try {
+      const response = await callTokenEndpoint(
+        cache.tenantId ?? 'common', cache.refreshToken, resource === 'owa' ? OWA_SCOPE : GRAPH_SCOPE,
+      );
+      const updated = updateTokenCache(expectedSession, {
+        ...(resource === 'owa' ? {
+          owaToken: response.access_token, owaTokenExpiry: Date.now() + response.expires_in * 1000,
+        } : {
+          graphToken: response.access_token, graphTokenExpiry: Date.now() + response.expires_in * 1000,
+        }),
+        ...(response.refresh_token ? { refreshToken: response.refresh_token } : {}),
+        extractedAt: Date.now(),
+      });
+      if (!updated) {
+        failures[resource] = 'cancelled';
+        return null;
+      }
+      return response.access_token;
+    } catch (error) {
+      failures[resource] = error instanceof RefreshError ? error.failure : 'transient';
+      return null;
+    }
+  });
+  queue = task.catch(() => {});
+  const promise = task.finally(() => { pending[resource] = null; });
+  pending[resource] = { session: expectedSession, promise };
+  return promise;
 }

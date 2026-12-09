@@ -23,11 +23,11 @@ export async function applyOutlookSignature(
       settingname: 'signaturehtml,signaturetxt,roaming_new_signature,roaming_reply_signature',
     });
     const defaultName = defaults.find(
-      setting => setting.name === `roaming_${kind}_signature`,
+      setting => setting.name.toLowerCase() === `roaming_${kind}_signature`,
     )?.value?.trim();
     const formatKey = format === 'HTML' ? 'htm' : 'txt';
     const legacyKey = format === 'HTML' ? 'signaturehtml' : 'signaturetxt';
-    let signature = defaults.find(setting => setting.name === legacyKey)?.value;
+    let signature = defaults.find(setting => setting.name.toLowerCase() === legacyKey)?.value;
 
     if (defaultName) {
       const signatures = await owaCloudSettingsGet<CloudSetting[]>(

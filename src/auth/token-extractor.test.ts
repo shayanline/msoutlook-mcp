@@ -23,7 +23,7 @@ const farFutureSec = () => Math.floor(Date.now() / 1000) + 7200;
 const pastSec = () => Math.floor(Date.now() / 1000) - 3600;
 
 function entry(value: Record<string, unknown>) {
-  return JSON.stringify(value);
+  return JSON.stringify({ clientId: OWA_CLIENT_ID, ...value });
 }
 
 describe('extractTokensFromLocalStorage', () => {
@@ -162,7 +162,89 @@ describe('extractTokensFromLocalStorage', () => {
   });
 });
 
+describe('account binding', () => {
+  function credential(account: string, kind: string, target: string, secret: string) {
+    return {
+      name: `msal.3|${account}|login.windows.net|${kind}|${OWA_CLIENT_ID}|tenant|${target}`,
+      value: entry({ secret, homeAccountId: account, realm: 'tenant', clientId: OWA_CLIENT_ID, target }),
+    };
+  }
+
+  it('does not combine an OWA token with another account refresh token', async () => {
+    const result = await extractTokensFromLocalStorage([
+      credential('a', 'accesstoken', 'https://outlook.office.com/.default', makeJwt({ exp: futureSec() })),
+      credential('b', 'refreshtoken', '', 'refresh-b'),
+    ]);
+    expect(result).toBeNull();
+  });
+
+  it('does not select access tokens issued to another client', async () => {
+    const access = credential('a', 'accesstoken', 'https://outlook.office.com/.default', makeJwt({ exp: futureSec() }));
+    access.value = entry({ ...JSON.parse(access.value), clientId: 'another-client' });
+    expect(await extractTokensFromLocalStorage([
+      access, credential('a', 'refreshtoken', '', 'refresh-a'),
+    ])).toBeNull();
+  });
+
+  it('omits a Graph token owned by another account', async () => {
+    const result = await extractTokensFromLocalStorage([
+      credential('a', 'accesstoken', 'https://outlook.office.com/.default', makeJwt({ exp: futureSec() })),
+      credential('b', 'accesstoken', 'https://graph.microsoft.com/.default', makeJwt({ exp: futureSec() })),
+      credential('a', 'refreshtoken', '', 'refresh-a'),
+    ]);
+    expect(result?.refreshToken).toBe('refresh-a');
+    expect(result?.graphToken).toBeUndefined();
+  });
+
+  it('uses the active MSAL account when several Outlook accounts are cached', async () => {
+    const selected = makeJwt({ exp: futureSec(), upn: 'b@example.test' });
+    const result = await extractTokensFromLocalStorage([
+      { name: `msal.${OWA_CLIENT_ID}.active-account-filters`, value: entry({ homeAccountId: 'b', tenantId: 'tenant' }) },
+      credential('a', 'accesstoken', 'https://outlook.office.com/.default', makeJwt({ exp: farFutureSec() })),
+      credential('b', 'accesstoken', 'https://outlook.office.com/.default', selected),
+      credential('a', 'refreshtoken', '', 'refresh-a'),
+      credential('b', 'refreshtoken', '', 'refresh-b'),
+    ]);
+    expect(result?.owaToken).toBe(selected);
+    expect(result?.refreshToken).toBe('refresh-b');
+    expect(result?.upn).toBe('b@example.test');
+  });
+
+  it('rejects ambiguous accounts instead of choosing the longest lived token', async () => {
+    expect(await extractTokensFromLocalStorage([
+      credential('a', 'accesstoken', 'https://outlook.office.com/.default', makeJwt({ exp: farFutureSec() })),
+      credential('b', 'accesstoken', 'https://outlook.office.com/.default', makeJwt({ exp: futureSec() })),
+      credential('a', 'refreshtoken', '', 'refresh-a'),
+      credential('b', 'refreshtoken', '', 'refresh-b'),
+    ])).toBeNull();
+  });
+
+  it('uses account metadata and MSAL expiry for opaque OWA and Graph tokens', async () => {
+    const withExpiry = (target: string, secret: string) => {
+      const item = credential('a', 'accesstoken', target, secret);
+      return { ...item, value: entry({ ...JSON.parse(item.value), expiresOn: String(futureSec()) }) };
+    };
+    const result = await extractTokensFromLocalStorage([
+      { name: 'msal.3|a|account', value: entry({ homeAccountId: 'a', realm: 'tenant', username: 'a@example.test' }) },
+      withExpiry('https://outlook.office.com/.default', 'opaque-owa'),
+      withExpiry('https://graph.microsoft.com/.default', 'opaque-graph'),
+      credential('a', 'refreshtoken', '', 'refresh-a'),
+    ]);
+    expect(result).toMatchObject({
+      owaToken: 'opaque-owa', graphToken: 'opaque-graph',
+      tenantId: 'tenant', upn: 'a@example.test',
+    });
+  });
+});
+
 describe('getOwaLocalStorage', () => {
+  it('does not accept a lookalike host or an insecure Outlook origin', () => {
+    expect(getOwaLocalStorage({ origins: [
+      { origin: 'https://outlook.cloud.microsoft.example.test', localStorage: [] },
+      { origin: 'http://outlook.office.com', localStorage: [] },
+      { origin: 'invalid URL', localStorage: [] },
+    ] })).toBeNull();
+  });
   it('returns the localStorage array for the owa origin', () => {
     const state: StorageState = {
       origins: [
