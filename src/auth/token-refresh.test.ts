@@ -2,17 +2,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const store = vi.hoisted(() => ({
   readTokenCache: vi.fn(),
-  writeTokenCache: vi.fn(),
+  updateTokenCache: vi.fn(),
 }));
 
 vi.mock('./session-store.js', () => ({
   readTokenCache: store.readTokenCache,
-  writeTokenCache: store.writeTokenCache,
+  updateTokenCache: store.updateTokenCache,
 }));
 
-import { refreshOwaToken, refreshGraphToken } from './token-refresh.js';
+import { refreshOwaToken, refreshGraphToken, isTransientRefreshFailure } from './token-refresh.js';
 
 const baseCache = {
+  sessionId: 'session-1',
   owaToken: 'old-owa',
   owaTokenExpiry: 1000,
   refreshToken: 'rt',
@@ -32,7 +33,13 @@ function jsonResponse(body: unknown, ok = true, status = 200) {
 beforeEach(() => {
   vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   store.readTokenCache.mockReset();
-  store.writeTokenCache.mockReset();
+  store.updateTokenCache.mockReset().mockImplementation((session, changes) => {
+    const cache = store.readTokenCache();
+    if (!cache || cache.sessionId !== session) return null;
+    const updated = { ...cache, ...changes };
+    store.readTokenCache.mockReturnValue(updated);
+    return updated;
+  });
 });
 
 afterEach(() => {
@@ -50,8 +57,8 @@ describe('refreshOwaToken', () => {
 
     const token = await refreshOwaToken();
     expect(token).toBe('new-owa');
-    expect(store.writeTokenCache).toHaveBeenCalledTimes(1);
-    const written = store.writeTokenCache.mock.calls[0][0];
+    expect(store.updateTokenCache).toHaveBeenCalledTimes(1);
+    const written = store.readTokenCache();
     expect(written.owaToken).toBe('new-owa');
     expect(written.refreshToken).toBe('new-rt');
 
@@ -70,7 +77,7 @@ describe('refreshOwaToken', () => {
 
     const token = await refreshOwaToken();
     expect(token).toBe('new-owa');
-    expect(store.writeTokenCache.mock.calls[0][0].refreshToken).toBe('rt');
+    expect(store.readTokenCache().refreshToken).toBe('rt');
   });
 
   it('returns null when there is no cache', async () => {
@@ -78,16 +85,20 @@ describe('refreshOwaToken', () => {
     expect(await refreshOwaToken()).toBeNull();
   });
 
-  it('returns null when tenantId is missing', async () => {
+  it('uses the common authority when an opaque token has no tenant claim', async () => {
     store.readTokenCache.mockReturnValue({ ...baseCache, tenantId: undefined });
-    expect(await refreshOwaToken()).toBeNull();
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ access_token: 'fresh', expires_in: 3600 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await refreshOwaToken()).toBe('fresh');
+    expect(fetchMock.mock.calls[0][0]).toContain('/common/');
   });
 
   it('returns null on a non-ok HTTP response', async () => {
     store.readTokenCache.mockReturnValue({ ...baseCache });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ error: 'bad' }, false, 400)));
     expect(await refreshOwaToken()).toBeNull();
-    expect(store.writeTokenCache).not.toHaveBeenCalled();
+    expect(store.updateTokenCache).not.toHaveBeenCalled();
+    expect(isTransientRefreshFailure('owa')).toBe(false);
   });
 
   it('returns null on a non-ok response whose body cannot be read', async () => {
@@ -120,18 +131,17 @@ describe('refreshOwaToken', () => {
     expect(await refreshOwaToken()).toBeNull();
   });
 
-  it('skips when a refresh is already in progress', async () => {
+  it('shares a pending refresh with concurrent callers', async () => {
     store.readTokenCache.mockReturnValue({ ...baseCache });
     let release: (v: Response) => void = () => {};
     const hanging = new Promise<Response>(r => { release = r; });
     vi.stubGlobal('fetch', vi.fn().mockReturnValue(hanging));
 
     const first = refreshOwaToken();
-    const second = await refreshOwaToken();
-    expect(second).toBeNull();
-
+    const second = refreshOwaToken();
     release(jsonResponse({ access_token: 'a', expires_in: 3600 }));
-    expect(await first).toBe('a');
+    expect(await Promise.all([first, second])).toEqual(['a', 'a']);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -143,7 +153,7 @@ describe('refreshGraphToken', () => {
     ));
     const token = await refreshGraphToken();
     expect(token).toBe('new-graph');
-    const written = store.writeTokenCache.mock.calls[0][0];
+    const written = store.readTokenCache();
     expect(written.graphToken).toBe('new-graph');
     expect(written.graphTokenExpiry).toBeGreaterThan(Date.now());
   });
@@ -159,18 +169,85 @@ describe('refreshGraphToken', () => {
     expect(await refreshGraphToken()).toBeNull();
   });
 
-  it('skips when a graph refresh is already in progress', async () => {
+  it('shares a pending Graph refresh with concurrent callers', async () => {
     store.readTokenCache.mockReturnValue({ ...baseCache });
     let release: (v: Response) => void = () => {};
     const hanging = new Promise<Response>(r => { release = r; });
     vi.stubGlobal('fetch', vi.fn().mockReturnValue(hanging));
 
     const first = refreshGraphToken();
-    const second = await refreshGraphToken();
-    expect(second).toBeNull();
-
+    const second = refreshGraphToken();
     release(jsonResponse({ access_token: 'g', expires_in: 3600 }));
-    expect(await first).toBe('g');
+    expect(await Promise.all([first, second])).toEqual(['g', 'g']);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('refresh lifecycle', () => {
+  it('does not share a previous session renewal with a new account session', async () => {
+    store.readTokenCache.mockReturnValue({ ...baseCache });
+    let release!: (response: Response) => void;
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve; }))
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'fresh-second-account', expires_in: 3600 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const first = refreshOwaToken();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    store.readTokenCache.mockReturnValue({ ...baseCache, sessionId: 'session-2' });
+    const second = refreshOwaToken();
+    release(jsonResponse({ access_token: 'discarded-first-account', expires_in: 3600 }));
+    expect(await Promise.all([first, second])).toEqual([null, 'fresh-second-account']);
+    expect(store.readTokenCache()).toMatchObject({ sessionId: 'session-2', owaToken: 'fresh-second-account' });
+  });
+
+  it('preserves both resource updates and uses the newly rotated refresh token', async () => {
+    store.readTokenCache.mockReturnValue({ ...baseCache });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'fresh-owa', expires_in: 3600, refresh_token: 'rotated' }))
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'fresh-graph', expires_in: 3600 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await Promise.all([refreshOwaToken(), refreshGraphToken()])).toEqual(['fresh-owa', 'fresh-graph']);
+    expect(store.readTokenCache()).toMatchObject({ owaToken: 'fresh-owa', graphToken: 'fresh-graph' });
+    expect(new URLSearchParams(fetchMock.mock.calls[1][1].body).get('refresh_token')).toBe('rotated');
+  });
+
+  it('does not recreate credentials after logout while HTTP renewal is pending', async () => {
+    store.readTokenCache.mockReturnValue({ ...baseCache });
+    let release!: (response: Response) => void;
+    const fetchMock = vi.fn().mockReturnValue(new Promise<Response>(resolve => { release = resolve; }));
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = refreshOwaToken();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    store.readTokenCache.mockReturnValue(null);
+    release(jsonResponse({ access_token: 'discarded', expires_in: 3600 }));
+    expect(await pending).toBeNull();
+    expect(store.readTokenCache()).toBeNull();
+  });
+
+  it('does not apply a previous account response after another account logs in', async () => {
+    store.readTokenCache.mockReturnValue({ ...baseCache });
+    let release!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(new Promise<Response>(resolve => { release = resolve; })));
+    const pending = refreshOwaToken();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    store.readTokenCache.mockReturnValue({ ...baseCache, sessionId: 'another-session', owaToken: 'another-account' });
+    release(jsonResponse({ access_token: 'discarded', expires_in: 3600 }));
+    expect(await pending).toBeNull();
+    expect(store.readTokenCache().owaToken).toBe('another-account');
+  });
+
+  it.each([429, 503])('classifies HTTP %i as a transient renewal failure', async status => {
+    store.readTokenCache.mockReturnValue({ ...baseCache });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({}, false, status)));
+    expect(await refreshOwaToken()).toBeNull();
+    expect(isTransientRefreshFailure('owa')).toBe(true);
+  });
+
+  it('rejects a malformed success response without overwriting cached tokens', async () => {
+    store.readTokenCache.mockReturnValue({ ...baseCache });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ expires_in: 'unknown' })));
+    expect(await refreshOwaToken()).toBeNull();
+    expect(store.updateTokenCache).not.toHaveBeenCalled();
   });
 });
 

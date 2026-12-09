@@ -1,6 +1,6 @@
 {
   "name": "msoutlook-mcp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "MCP server for Microsoft Outlook web. No app registration required, uses your existing Outlook session.",
   "keywords": [
     "mcp",
@@ -18,7 +18,8 @@
     "msoutlook-mcp": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*"
   ],
   "scripts": {
     "prepare": "npm run build",
@@ -31,13 +32,15 @@
     "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
-    "playwright": "^1.52.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "playwright": "^1.60.0",
+    "proper-lockfile": "^4.1.2",
     "sql.js": "^1.14.1",
-    "zod": "^3.24.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/proper-lockfile": "^4.1.4",
     "@types/sql.js": "^1.4.11",
     "@vitest/coverage-v8": "^4.1.8",
     "tsx": "^4.19.0",

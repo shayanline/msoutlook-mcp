@@ -8,11 +8,11 @@
 import { logger } from '../utils/logger.js';
 import { TOKEN_REFRESH_BUFFER_MS } from '../constants.js';
 import { readTokenCache } from './session-store.js';
-import { refreshOwaToken, refreshGraphToken } from './token-refresh.js';
+import { refreshOwaToken, refreshGraphToken, isTransientRefreshFailure } from './token-refresh.js';
 import { headlessTokenRefresh } from './browser-login.js';
 
 export { browserLogin, headlessTokenRefresh, type LoginResult } from './browser-login.js';
-export { clearSession, hasSessionState, isSessionLikelyExpired, readTokenCache } from './session-store.js';
+export { clearSession, hasSessionState, isSessionLikelyExpired, readTokenCache, getSessionGeneration } from './session-store.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Token Access
@@ -34,12 +34,18 @@ export async function getOwaToken(): Promise<string | null> {
   logger.debug('OWA token expiring soon, refreshing...');
 
   // Try HTTP refresh first (fast, no browser)
-  const httpRefreshed = await refreshOwaToken();
+  const httpRefreshed = await refreshOwaToken(cache.sessionId);
   if (httpRefreshed) return httpRefreshed;
+  if (isTransientRefreshFailure('owa')) {
+    const current = readTokenCache();
+    return current && current.sessionId === cache.sessionId && current.owaTokenExpiry > Date.now()
+      ? current.owaToken : null;
+  }
+  if (readTokenCache()?.sessionId !== cache.sessionId) return null;
 
   // Fall back to headless browser refresh
   logger.info('HTTP refresh failed, attempting headless browser refresh...');
-  const browserRefreshed = await headlessTokenRefresh();
+  const browserRefreshed = await headlessTokenRefresh(cache.sessionId);
   if (browserRefreshed) {
     return readTokenCache()?.owaToken ?? null;
   }
@@ -50,7 +56,7 @@ export async function getOwaToken(): Promise<string | null> {
 
 /**
  * Get a valid Graph access token, refreshing automatically if needed.
- * Falls back to OWA token if Graph token unavailable (some endpoints accept either).
+ * Graph credentials are kept separate from Outlook resource credentials.
  */
 export async function getGraphToken(): Promise<string | null> {
   const cache = readTokenCache();
@@ -63,8 +69,13 @@ export async function getGraphToken(): Promise<string | null> {
 
   logger.debug('Graph token expiring soon or missing, refreshing...');
 
-  const refreshed = await refreshGraphToken();
+  const refreshed = await refreshGraphToken(cache.sessionId);
   if (refreshed) return refreshed;
+  if (isTransientRefreshFailure('graph')) {
+    const current = readTokenCache();
+    return current && current.sessionId === cache.sessionId && current.graphTokenExpiry
+      && current.graphTokenExpiry > Date.now() ? current.graphToken ?? null : null;
+  }
 
   logger.warn('Graph token refresh failed');
   return null;
@@ -76,7 +87,7 @@ export async function getGraphToken(): Promise<string | null> {
 export function isAuthenticated(): boolean {
   const cache = readTokenCache();
   if (!cache) return false;
-  // Has a valid refresh token (refresh tokens last ~90 days)
+  // Cached credentials indicate a saved session, not a guarantee of renewal.
   return !!cache.refreshToken;
 }
 

@@ -104,25 +104,25 @@ async function decryptPayload(
  */
 export async function loadMsalEncryptionKey(
   cookies: PlaywrightCookie[] | undefined,
+  keyId?: string,
+  origin?: string,
 ): Promise<MsalEncryptionKey | null> {
-  const raw = cookies?.find(c => c.name === ENCRYPTION_COOKIE)?.value;
-  if (!raw) return null;
-
-  try {
-    const parsed = JSON.parse(decodeURIComponent(raw)) as { key?: string; id?: string };
-    if (!parsed?.key || !parsed?.id) return null;
-    const baseKey = base64DecToArr(parsed.key);
-    return {
-      id: parsed.id,
-      key: await generateHKDF(baseKey),
-    };
-  } catch (err) {
-    logger.debug(
-      'Failed to parse msal.cache.encryption cookie',
-      err instanceof Error ? err.message : String(err),
-    );
-    return null;
+  const hostname = origin ? new URL(origin).hostname : undefined;
+  for (const cookie of cookies ?? []) {
+    if (cookie.name !== ENCRYPTION_COOKIE) continue;
+    if (hostname && cookie.domain) {
+      const domain = cookie.domain.replace(/^\./, '').toLowerCase();
+      if (hostname !== domain && !hostname.endsWith(`.${domain}`)) continue;
+    }
+    try {
+      const parsed = JSON.parse(decodeURIComponent(cookie.value)) as { key?: string; id?: string };
+      if (!parsed?.key || !parsed?.id || (keyId && parsed.id !== keyId)) continue;
+      return { id: parsed.id, key: await generateHKDF(base64DecToArr(parsed.key)) };
+    } catch {
+      logger.debug('An invalid MSAL encryption cookie was ignored');
+    }
   }
+  return null;
 }
 
 /**
@@ -132,10 +132,10 @@ export async function loadMsalEncryptionKey(
 export async function resolveMsalLocalStorage(
   localStorage: Array<{ name: string; value: string }>,
   cookies?: PlaywrightCookie[],
+  origin?: string,
 ): Promise<Array<{ name: string; value: string }>> {
-  const encryption = await loadMsalEncryptionKey(cookies);
+  const keys = new Map<string, MsalEncryptionKey | null>();
   let decryptedCount = 0;
-  let skippedExpired = 0;
   let decryptFailures = 0;
   const resolved: Array<{ name: string; value: string }> = [];
 
@@ -159,12 +159,12 @@ export async function resolveMsalLocalStorage(
       continue;
     }
 
+    if (!keys.has(entry.id)) {
+      keys.set(entry.id, await loadMsalEncryptionKey(cookies, entry.id, origin));
+    }
+    const encryption = keys.get(entry.id);
     if (!encryption) {
       decryptFailures++;
-      continue;
-    }
-    if (entry.id !== encryption.id) {
-      skippedExpired++;
       continue;
     }
 
@@ -181,22 +181,16 @@ export async function resolveMsalLocalStorage(
       }
       resolved.push({ name: key, value: JSON.stringify(decrypted) });
       decryptedCount++;
-    } catch (err) {
+    } catch {
       decryptFailures++;
-      logger.debug(
-        'MSAL decrypt failed for key',
-        key.slice(0, 80),
-        err instanceof Error ? err.message : String(err),
-      );
+      logger.debug('An MSAL cache entry could not be decrypted');
     }
   }
 
-  if (decryptedCount || skippedExpired || decryptFailures) {
+  if (decryptedCount || decryptFailures) {
     logger.debug('MSAL localStorage decrypt summary', {
       decryptedCount,
-      skippedExpired,
       decryptFailures,
-      hasEncryptionCookie: !!encryption,
     });
   }
 

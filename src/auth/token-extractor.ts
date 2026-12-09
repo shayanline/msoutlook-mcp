@@ -37,6 +37,9 @@ interface MsalEntry {
   homeAccountId?: string;
   clientId?: string;
   environment?: string;
+  username?: string;
+  tenantId?: string;
+  localAccountId?: string;
 }
 
 interface JwtPayload {
@@ -71,10 +74,6 @@ function getJwtExpiry(token: string): Date | null {
   return new Date(payload.exp * 1000);
 }
 
-function isJwt(value: string): boolean {
-  return typeof value === 'string' && value.startsWith('ey');
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Extraction from Playwright storageState localStorage entries
 // ─────────────────────────────────────────────────────────────────────────────
@@ -88,86 +87,73 @@ function isJwt(value: string): boolean {
 export async function extractTokensFromLocalStorage(
   localStorage: Array<{ name: string; value: string }>,
   cookies?: PlaywrightCookie[],
+  origin?: string,
 ): Promise<ExtractedTokens | null> {
-  const resolved = await resolveMsalLocalStorage(localStorage, cookies);
-
-  let bestOwaToken: { token: string; expiry: Date } | null = null;
-  let bestGraphToken: { token: string; expiry: Date } | null = null;
-  let refreshToken: string | null = null;
-  let tenantId: string | undefined;
-  let upn: string | undefined;
-
-  for (const item of resolved) {
-    const key = item.name;
+  const resolved = await resolveMsalLocalStorage(localStorage, cookies, origin);
+  const entries: Array<{ key: string; entry: MsalEntry; account: string }> = [];
+  let active: { homeAccountId?: string; tenantId?: string } | undefined;
+  for (const { name: key, value } of resolved) {
     if (!key.startsWith('msal.')) continue;
-
-    let entry: MsalEntry;
     try {
-      entry = JSON.parse(item.value) as MsalEntry;
+      const entry = JSON.parse(value) as MsalEntry;
+      if (!entry || typeof entry !== 'object') continue;
+      if (!entry.clientId && (key.includes('accesstoken') || key.includes('refreshtoken'))) {
+        entry.clientId = key.split('|')[4];
+      }
+      if (key.includes(OWA_CLIENT_ID)
+        && (key.endsWith('.active-account') || key.endsWith('.active-account-filters'))) {
+        active = entry;
+      }
+      entries.push({ key, entry, account: entry.homeAccountId ?? key.split('|')[1] ?? '' });
     } catch {
       continue;
     }
+  }
 
-    if (!entry.secret) continue;
-
-    // ── Refresh Token ─────────────────────────────────────────────────────
-    if (key.includes('refreshtoken') && entry.clientId === OWA_CLIENT_ID) {
-      refreshToken = entry.secret;
-      continue;
-    }
-
-    // ── Access Tokens ─────────────────────────────────────────────────────
-    if (!key.includes('accesstoken')) continue;
-
-    const isOwaToken = entry.target?.includes('outlook.office.com') ?? false;
-    let expiry = isJwt(entry.secret) ? getJwtExpiry(entry.secret) : null;
-    if (!expiry && isOwaToken) {
+  const access = entries.flatMap(item => {
+    const { key, entry } = item;
+    if (!item.account || !key.includes('accesstoken') || typeof entry.secret !== 'string'
+      || entry.clientId !== OWA_CLIENT_ID) return [];
+    let expiry = getJwtExpiry(entry.secret);
+    if (!expiry) {
       const expiresOn = Number(entry.expiresOn);
       if (Number.isFinite(expiresOn) && expiresOn > 0) expiry = new Date(expiresOn * 1000);
     }
-    if (!expiry) continue;
-    if (expiry.getTime() <= Date.now()) continue; // skip expired
-
-    // Extract UPN and tenant from any token
-    if (!upn) {
-      const payload = decodeJwtPayload(entry.secret);
-      if (payload) {
-        upn = payload.upn ?? payload.preferred_username;
-        tenantId = tenantId ?? payload.tid;
-      }
-    }
-
-    // OWA token — scope contains outlook.office.com
-    if (isOwaToken) {
-      if (!bestOwaToken || expiry > bestOwaToken.expiry) {
-        bestOwaToken = { token: entry.secret, expiry };
-      }
-    }
-
-    // Graph token — scope contains graph.microsoft.com
-    if (entry.target?.includes('graph.microsoft.com')) {
-      if (!bestGraphToken || expiry > bestGraphToken.expiry) {
-        bestGraphToken = { token: entry.secret, expiry };
-      }
-    }
-  }
-
-  if (!bestOwaToken || !refreshToken) {
-    logger.debug('Token extraction failed', {
-      hasOwaToken: !!bestOwaToken,
-      hasRefreshToken: !!refreshToken,
-    });
+    if (!expiry || !Number.isFinite(expiry.getTime()) || expiry.getTime() <= Date.now()) return [];
+    const payload = decodeJwtPayload(entry.secret);
+    return [{ ...item, expiry, payload, tenant: entry.realm ?? payload?.tid }];
+  });
+  const owaCandidates = access.filter(({ entry, account, tenant }) =>
+    entry.target?.includes('outlook.office.com')
+    && (!active?.homeAccountId || active.homeAccountId === account)
+    && (!active?.tenantId || active.tenantId === tenant),
+  );
+  const identities = new Set(owaCandidates.map(item => `${item.account}:${item.tenant ?? ''}`));
+  if (identities.size !== 1) {
+    logger.debug('No unambiguous Outlook account was found in the MSAL cache');
     return null;
   }
+  const selected = owaCandidates.sort((a, b) => b.expiry.getTime() - a.expiry.getTime())[0];
+  const refresh = entries.find(({ key, entry, account }) =>
+    key.includes('refreshtoken') && entry.clientId === OWA_CLIENT_ID
+    && account === selected.account && typeof entry.secret === 'string' && entry.secret.length > 0,
+  );
+  if (!refresh) return null;
+  const graph = access
+    .filter(item => item.account === selected.account && item.tenant === selected.tenant
+      && item.entry.target?.includes('graph.microsoft.com'))
+    .sort((a, b) => b.expiry.getTime() - a.expiry.getTime())[0];
+  const accountInfo = entries.find(item => item.account === selected.account && item.entry.username
+    && (!item.entry.realm || item.entry.realm === selected.tenant))?.entry;
 
   return {
-    owaToken: bestOwaToken.token,
-    owaTokenExpiry: bestOwaToken.expiry,
-    graphToken: bestGraphToken?.token,
-    graphTokenExpiry: bestGraphToken?.expiry,
-    refreshToken,
-    tenantId,
-    upn,
+    owaToken: selected.entry.secret,
+    owaTokenExpiry: selected.expiry,
+    graphToken: graph?.entry.secret,
+    graphTokenExpiry: graph?.expiry,
+    refreshToken: refresh.entry.secret,
+    tenantId: selected.tenant,
+    upn: accountInfo?.username ?? selected.payload?.upn ?? selected.payload?.preferred_username,
   };
 }
 
@@ -201,7 +187,14 @@ export function getOwaLocalStorage(
   if (!origins?.length) return null;
 
   for (const host of OWA_STORAGE_HOSTS) {
-    const match = origins.find(o => o.origin.includes(host));
+    const match = origins.find(o => {
+      try {
+        const url = new URL(o.origin);
+        return url.protocol === 'https:' && url.hostname === host;
+      } catch {
+        return false;
+      }
+    });
     if (match) return match.localStorage;
   }
   return null;

@@ -50,8 +50,8 @@ export const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
 // Token / Refresh
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Refresh tokens ~55 minutes before expiry (access tokens last 1 hour). */
-export const TOKEN_REFRESH_BUFFER_MS = 55 * 60 * 1000;
+/** Renew shortly before expiry while allowing for clock skew. */
+export const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
 /** How long to wait for user to complete browser login (ms). */
 export const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;

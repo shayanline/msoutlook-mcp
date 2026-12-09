@@ -2,34 +2,39 @@
  * Playwright-based browser login flow for Outlook Web App.
  *
  * Ported closely from msteams-mcp's browser auth approach:
- * - Uses the system default browser (Edge on Windows, Chrome on macOS)
+ * - Uses the supported system default browser when available
+ * - Reuses a running browser profile over CDP when available
  * - Imports Microsoft SSO cookies from the user's real browser profile,
  *   enabling silent authentication without typing credentials
- * - Headless first, visible browser only as last resort
+ * - Uses the saved MCP profile when a running browser is unavailable
  * - Handles stale SingletonLock files from crashed sessions
  */
 
-import { chromium, type BrowserContext } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { logger } from '../utils/logger.js';
 import { OWA_URL, LOGIN_TIMEOUT_MS } from '../constants.js';
 import {
   getBrowserProfileDir,
-  writeSessionState,
-  writeTokenCache,
+  hasSessionState,
+  readSessionState,
+  getSessionGeneration,
+  saveSession,
+  requiresProfileReset,
   clearSession,
   type TokenCache,
 } from './session-store.js';
 import { extractTokensFromLocalStorage, getOwaLocalStorage } from './token-extractor.js';
 import { importMicrosoftCookies } from '../browser/cookie-import.js';
+import { acquireProfileLock, removeStaleProfileLock } from '../browser/profile-lock.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Browser channel
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Microsoft login domains — redirect to these means we're not authenticated. */
+/** Microsoft login hosts whose cookies can restore the Outlook session. */
 const LOGIN_DOMAINS = [
   'login.microsoftonline.com',
   'login.live.com',
@@ -54,7 +59,7 @@ function owaAccessTokenPresent(): boolean {
  *
  * Priority:
  * 1. MSOUTLOOK_BROWSER env var (explicit override)
- * 2. macOS system default browser (read from LaunchServices)
+ * 2. System default browser (Chrome or Edge)
  * 3. Platform fallback: Chrome on macOS/Linux, Edge on Windows
  */
 function getBrowserChannel(): string {
@@ -68,6 +73,20 @@ function getBrowserChannel(): string {
       return detected;
     }
     return 'chrome'; // macOS fallback (same as msteams-mcp)
+  }
+
+  try {
+    const browser = process.platform === 'win32'
+      ? execFileSync('reg', [
+        'query',
+        'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice',
+        '/v', 'ProgId',
+      ], { encoding: 'utf8', timeout: 3000 })
+      : execFileSync('xdg-settings', ['get', 'default-web-browser'], { encoding: 'utf8', timeout: 3000 });
+    if (/edge/i.test(browser)) return 'msedge';
+    if (/chrome/i.test(browser)) return 'chrome';
+  } catch {
+    // Keep the platform fallback when the default browser cannot be detected.
   }
 
   return process.platform === 'win32' ? 'msedge' : 'chrome';
@@ -106,26 +125,7 @@ function getMacOSDefaultBrowser(): string | undefined {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function cleanupStaleSingletonLock(profileDir: string): void {
-  const lockPath = path.join(profileDir, 'SingletonLock');
-  if (!fs.existsSync(lockPath)) return;
-
-  try {
-    const linkTarget = fs.readlinkSync(lockPath);
-    const match = linkTarget.match(/-(\d+)$/);
-    if (match) {
-      const pid = parseInt(match[1], 10);
-      try {
-        process.kill(pid, 0); // signal 0 = check if process exists
-        return; // still running — don't remove
-      } catch {
-        // process is gone — remove stale lock
-      }
-    }
-    fs.unlinkSync(lockPath);
-    logger.debug('Removed stale SingletonLock');
-  } catch {
-    // ignore
-  }
+  removeStaleProfileLock(profileDir);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -137,10 +137,18 @@ function hasSavedBrowserProfile(): boolean {
   return fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
 }
 
-async function extractAndCacheTokens(context: BrowserContext): Promise<string | null> {
-  const state = await context.storageState();
-  writeSessionState(state);
-
+async function extractAndCacheTokens(context: BrowserContext, generation: string, page?: Page): Promise<string | null> {
+  // A shared browser can contain unrelated accounts and sites. Save only this
+  // Outlook tab and the Microsoft cookies needed to restore its session.
+  const state = page ? {
+    cookies: await context.cookies([page.url(), ...LOGIN_DOMAINS.map(domain => `https://${domain}`)]),
+    origins: [{
+      origin: new URL(page.url()).origin,
+      localStorage: await page.evaluate(() =>
+        Object.entries(localStorage).map(([name, value]) => ({ name, value })),
+      ),
+    }],
+  } : await context.storageState();
   const ls = getOwaLocalStorage(state);
   if (!ls) {
     logger.debug('Could not find Outlook origin in session state');
@@ -149,7 +157,8 @@ async function extractAndCacheTokens(context: BrowserContext): Promise<string | 
 
   // Pass cookies so MSAL v4 encrypted localStorage entries can be decrypted
   // via the msal.cache.encryption session cookie.
-  const tokens = await extractTokensFromLocalStorage(ls, state.cookies);
+  const origin = state.origins.find(item => item.localStorage === ls)?.origin;
+  const tokens = await extractTokensFromLocalStorage(ls, state.cookies, origin);
   if (!tokens) {
     logger.debug('Could not extract OWA tokens from localStorage');
     return null;
@@ -165,74 +174,103 @@ async function extractAndCacheTokens(context: BrowserContext): Promise<string | 
     upn: tokens.upn,
     extractedAt: Date.now(),
   };
-  writeTokenCache(cache);
+  if (!saveSession(generation, cache, state)) return null;
   return tokens.upn ?? 'unknown';
 }
 
-/**
- * Launch a persistent context, clean up stale locks first.
- * Falls back to removing the lock and retrying once if a lock conflict occurs.
- */
-async function launchContext(profileDir: string, headless: boolean, channel: string): Promise<BrowserContext> {
-  cleanupStaleSingletonLock(profileDir);
-
-  const launch = () => chromium.launchPersistentContext(profileDir, {
-    headless,
+async function connectToExistingBrowser(channel: string): Promise<Browser | null> {
+  const configuredEndpoint = process.env.MSOUTLOOK_CDP_ENDPOINT?.trim();
+  const endpoints = configuredEndpoint ? [configuredEndpoint] : [
     channel,
-    viewport: { width: 1280, height: 800 },
-    acceptDownloads: false,
-  });
+    'http://127.0.0.1:9222',
+    'ws://127.0.0.1:9222/devtools/browser',
+  ];
+
+  for (const endpoint of endpoints) {
+    let browser: Browser | null = null;
+    try {
+      browser = await chromium.connectOverCDP(endpoint, { timeout: 10_000, noDefaults: true });
+      if (!configuredEndpoint && endpoint !== channel) {
+        const session = await browser.newBrowserCDPSession();
+        try {
+          const { userAgent } = await session.send('Browser.getVersion');
+          const matches = channel === 'msedge'
+            ? userAgent.includes('Edg/')
+            : channel === 'chrome' && userAgent.includes('Chrome/') && !userAgent.includes('Edg/');
+          if (!matches) {
+            await browser.close();
+            continue;
+          }
+        } finally {
+          await session.detach().catch(() => {});
+        }
+      }
+      return browser;
+    } catch {
+      // A missing port or denied connection must not prevent normal login.
+      await browser?.close().catch(() => {});
+    }
+  }
+  return null;
+}
+
+async function existingBrowserLogin(generation: string): Promise<LoginResult | null> {
+  const browser = await connectToExistingBrowser(getBrowserChannel());
+  if (!browser) return null;
+  let page: Page | null = null;
 
   try {
-    return await launch();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('ProcessSingleton') || msg.includes('SingletonLock')) {
-      logger.debug('Profile lock conflict — removing lock and retrying');
-      const lockPath = path.join(profileDir, 'SingletonLock');
-      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
-      return launch();
-    }
-    throw err;
+    const context = browser.contexts()[0];
+    if (!context) return null;
+
+    logger.info('Using your running browser profile for Outlook login. Approve the connection if prompted.');
+    page = await context.newPage();
+    await page.goto(OWA_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await page.waitForFunction(owaAccessTokenPresent, undefined, { timeout: LOGIN_TIMEOUT_MS });
+    const upn = await extractAndCacheTokens(context, generation, page);
+    return upn ? { upn, method: 'existing-browser' } : null;
+  } catch {
+    logger.debug('Existing browser login unavailable. Using the saved MCP browser profile.');
+    return null;
+  } finally {
+    await page?.close().catch(() => {});
+    // For a CDP connection, Browser.close disconnects without closing the
+    // user's browser. Never close its shared context.
+    await browser.close().catch(() => {});
   }
 }
 
 /**
- * Wait for OWA to authenticate AND for MSAL tokens to be present in localStorage.
- * Uses a redirect-detection approach (like msteams-mcp) for fast failure on
- * unauthenticated sessions, so we don't sit at a blank login page for 30s+.
- *
- * @returns true if authenticated with tokens, false if redirected to login
+ * Hold an application lock for the context lifetime. Chromium remains the
+ * authority on whether its own profile lock permits the launch.
+ */
+async function launchContext(profileDir: string, headless: boolean, channel: string): Promise<BrowserContext> {
+  const release = await acquireProfileLock(profileDir);
+  try {
+    cleanupStaleSingletonLock(profileDir);
+    const context = await chromium.launchPersistentContext(profileDir, {
+      headless, channel, viewport: { width: 1280, height: 800 }, acceptDownloads: false,
+    });
+    context.on('close', () => { void release().catch(() => {}); });
+    return context;
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
+/**
+ * Allow normal Microsoft redirects while waiting for an Outlook token.
  */
 async function waitForOwaAuth(context: BrowserContext, timeoutMs: number): Promise<boolean> {
   const page = context.pages()[0] ?? await context.newPage();
-
-  // Detect redirect to Microsoft login — fast signal that the session is invalid
-  let redirectedToLogin = false;
-  const onNavigation = (frame: { url: () => string }) => {
-    if (frame === page.mainFrame() && LOGIN_DOMAINS.some(d => frame.url().includes(d))) {
-      redirectedToLogin = true;
-    }
-  };
-  page.on('framenavigated', onNavigation);
-
   try {
-    await page.goto(OWA_URL, { waitUntil: 'domcontentloaded' });
-
-    // Give MSAL 5 s to either redirect to login or silently authenticate.
-    // If redirected to login page, return false immediately.
-    const deadline = Date.now() + Math.min(timeoutMs, 5_000);
-    while (Date.now() < deadline) {
-      if (redirectedToLogin) return false;
-      await page.waitForTimeout(100);
-    }
-    if (redirectedToLogin) return false;
-
-    // No login redirect — session appears valid. Now wait for the MSAL token.
-    await page.waitForFunction(owaAccessTokenPresent, { timeout: timeoutMs });
+    await page.goto(OWA_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await page.waitForFunction(owaAccessTokenPresent, undefined, { timeout: timeoutMs });
     return true;
-  } finally {
-    page.off('framenavigated', onNavigation);
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') return false;
+    throw error;
   }
 }
 
@@ -278,19 +316,25 @@ async function waitForMsalTokens(
 // Headless login (primary)
 // ─────────────────────────────────────────────────────────────────────────────
 
-export async function headlessLogin(): Promise<LoginResult | null> {
+export async function headlessLogin(expectedGeneration?: string): Promise<LoginResult | null> {
   logger.debug('Attempting headless (silent) login...');
+  if (requiresProfileReset()) return null;
 
+  const generation = expectedGeneration ?? getSessionGeneration();
   const profileDir = getBrowserProfileDir();
   const channel = getBrowserChannel();
+  const savedState = readSessionState();
   let context: BrowserContext | null = null;
 
   try {
     context = await launchContext(profileDir, true, channel);
+    if (savedState) {
+      await context.setStorageState(savedState as Awaited<ReturnType<BrowserContext['storageState']>>);
+    }
 
-    const authenticated = await waitForOwaAuth(context, 5_000);
+    const authenticated = await waitForOwaAuth(context, 30_000);
     if (!authenticated) {
-      logger.debug('Headless: session invalid or expired (login redirect detected)');
+      logger.debug('Headless authentication did not complete within the timeout');
       return null;
     }
 
@@ -302,7 +346,7 @@ export async function headlessLogin(): Promise<LoginResult | null> {
       return null;
     }
 
-    const upn = await extractAndCacheTokens(context);
+    const upn = await extractAndCacheTokens(context, generation);
     if (!upn) return null;
     logger.info(`Headless login succeeded (${upn})`);
     return { upn, method: 'headless-sso' };
@@ -340,9 +384,10 @@ async function showOverlay(page: import('playwright').Page, phase: 'pending' | '
   } catch { /* cosmetic — ignore */ }
 }
 
-export async function headedLogin(clearCookiesFirst = false): Promise<LoginResult | null> {
+export async function headedLogin(clearCookiesFirst = false, expectedGeneration?: string): Promise<LoginResult | null> {
   logger.info('Opening browser for interactive login...');
 
+  const generation = expectedGeneration ?? getSessionGeneration();
   const profileDir = getBrowserProfileDir();
   const channel = getBrowserChannel();
   let context: BrowserContext | null = null;
@@ -353,8 +398,8 @@ export async function headedLogin(clearCookiesFirst = false): Promise<LoginResul
     context.on('close', () => { browserClosed = true; });
 
     // For force_new: clear browser cookies before importing fresh ones
-    if (clearCookiesFirst) {
-      await context.clearCookies();
+    if (clearCookiesFirst || requiresProfileReset()) {
+      await context.setStorageState({ cookies: [], origins: [] });
       logger.debug('Browser cookies cleared for force_new login');
     }
 
@@ -362,14 +407,14 @@ export async function headedLogin(clearCookiesFirst = false): Promise<LoginResul
     // instant silent sign-in without typing credentials (same as msteams-mcp).
     await importMicrosoftCookies(context, channel);
 
-    const authenticated = await waitForOwaAuth(context, LOGIN_TIMEOUT_MS);
+    const authenticated = await waitForOwaAuth(context, 5_000);
     const page = context.pages()[0];
 
     if (!authenticated) {
-      // Login redirect — user needs to sign in manually; wait for them
+      // Allow time for manual sign in or MFA after the silent attempt.
       logger.info('Waiting for you to complete sign-in in the browser...');
       if (page) {
-        await page.waitForFunction(owaAccessTokenPresent, { timeout: LOGIN_TIMEOUT_MS });
+        await page.waitForFunction(owaAccessTokenPresent, undefined, { timeout: LOGIN_TIMEOUT_MS });
       }
     }
 
@@ -380,7 +425,7 @@ export async function headedLogin(clearCookiesFirst = false): Promise<LoginResul
       await showOverlay(page, 'saving');
     }
 
-    const upn = await extractAndCacheTokens(context);
+    const upn = await extractAndCacheTokens(context, generation);
     if (!upn) {
       if (page) await showOverlay(page, 'error');
       return null;
@@ -414,7 +459,7 @@ export async function headedLogin(clearCookiesFirst = false): Promise<LoginResul
 export interface LoginResult {
   upn: string;
   /** How authentication was completed. */
-  method: 'token-cache' | 'headless-sso' | 'headed-browser';
+  method: 'token-cache' | 'existing-browser' | 'headless-sso' | 'headed-browser';
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -427,15 +472,24 @@ export interface LoginResult {
  * @param forceNew - When true, clear the saved session and force a full
  *   re-authentication (mirrors msteams-mcp's `forceNew` option).
  */
-export async function browserLogin(forceNew = false): Promise<LoginResult | null> {
+export async function browserLogin(forceNew = false, expectedGeneration?: string): Promise<LoginResult | null> {
   if (forceNew) {
     clearSession();
     logger.info('Forced re-login — cleared previous session and token cache.');
   }
+  const generation = getSessionGeneration();
+  if (!forceNew && expectedGeneration && generation !== expectedGeneration) return null;
 
-  if (!forceNew && hasSavedBrowserProfile()) {
-    const result = await headlessLogin();
+  if (!forceNew) {
+    const result = await existingBrowserLogin(generation);
     if (result) return result;
+    if (getSessionGeneration() !== generation) return null;
+  }
+
+  if (!forceNew && (hasSavedBrowserProfile() || hasSessionState())) {
+    const result = await headlessLogin(generation);
+    if (result) return result;
+    if (getSessionGeneration() !== generation) return null;
     logger.info('Headless login failed — falling back to visible browser...');
   } else if (!forceNew) {
     logger.info('No saved browser profile — opening visible browser for first-time setup...');
@@ -443,13 +497,25 @@ export async function browserLogin(forceNew = false): Promise<LoginResult | null
 
   // Pass clearCookiesFirst=true for force_new so the browser profile's cookies
   // are wiped before importing fresh SSO cookies (mirrors msteams-mcp forceNewLogin).
-  return headedLogin(forceNew);
+  return headedLogin(forceNew, generation);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Token refresh alias
 // ─────────────────────────────────────────────────────────────────────────────
 
-export async function headlessTokenRefresh(): Promise<boolean> {
-  return (await headlessLogin()) !== null;
+let headlessRefresh: { generation: string; promise: Promise<boolean> } | null = null;
+
+export function headlessTokenRefresh(expectedGeneration?: string): Promise<boolean> {
+  const current = getSessionGeneration();
+  const generation = expectedGeneration ?? current;
+  if (generation !== current) return Promise.resolve(false);
+  if (headlessRefresh) {
+    return headlessRefresh.generation === generation ? headlessRefresh.promise
+      : headlessRefresh.promise.then(() => headlessTokenRefresh(generation));
+  }
+  const promise = headlessLogin(generation).then(result => result !== null)
+    .finally(() => { headlessRefresh = null; });
+  headlessRefresh = { generation, promise };
+  return promise;
 }

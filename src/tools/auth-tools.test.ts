@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   browserLogin, getAuthStatus, clearSession, getOwaToken,
-  hasSessionState, isSessionLikelyExpired,
+  hasSessionState, isSessionLikelyExpired, getSessionGeneration,
 } from '../auth/index.js';
 import { registerAuthTools } from './auth-tools.js';
 
@@ -12,6 +12,7 @@ vi.mock('../auth/index.js', () => ({
   getOwaToken: vi.fn(),
   hasSessionState: vi.fn(),
   isSessionLikelyExpired: vi.fn(),
+  getSessionGeneration: vi.fn(() => 'session-1'),
 }));
 
 type Reg = { schema: any; handler: (a: any) => Promise<any> };
@@ -23,12 +24,16 @@ function setup() {
 }
 const text = (r: any) => r.content[0].text;
 
-beforeEach(() => { vi.clearAllMocks(); setup(); });
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(getSessionGeneration).mockReturnValue('session-1');
+  setup();
+});
 
 describe('outlook_login', () => {
   it('fast path: valid token already authenticated', async () => {
     vi.mocked(getOwaToken).mockResolvedValue('tok');
-    vi.mocked(getAuthStatus).mockReturnValue({ upn: 'me@x.com', owaTokenMinutesRemaining: 30, owaTokenExpiry: 'e' } as any);
+    vi.mocked(getAuthStatus).mockReturnValue({ authenticated: true, upn: 'me@x.com', owaTokenMinutesRemaining: 30, owaTokenExpiry: 'e' } as any);
     const p = JSON.parse(text(await tools.get('outlook_login')!.handler({})));
     expect(p.success).toBe(true);
     expect(p.message).toContain('30 more minutes');
@@ -40,15 +45,22 @@ describe('outlook_login', () => {
     vi.mocked(browserLogin).mockResolvedValue({ method: 'headed-browser', upn: 'me@x.com' } as any);
     const p = JSON.parse(text(await tools.get('outlook_login')!.handler({})));
     expect(p.success).toBe(true);
-    expect(browserLogin).toHaveBeenCalledWith(false);
+    expect(browserLogin).toHaveBeenCalledWith(false, 'session-1');
     expect(p.message).toContain('successfully');
   });
-  it('token below threshold -> headless-sso', async () => {
+  it('does not launch another browser when renewal returns a usable short lived token', async () => {
     vi.mocked(getOwaToken).mockResolvedValue('tok');
-    vi.mocked(getAuthStatus).mockReturnValue({ owaTokenMinutesRemaining: 5 } as any);
-    vi.mocked(browserLogin).mockResolvedValue({ method: 'headless-sso', upn: 'a@b.com' } as any);
+    vi.mocked(getAuthStatus).mockReturnValue({ authenticated: true, owaTokenMinutesRemaining: 5 } as any);
     const p = JSON.parse(text(await tools.get('outlook_login')!.handler({})));
-    expect(p.message).toContain('silently');
+    expect(p.message).toContain('Already authenticated');
+    expect(browserLogin).not.toHaveBeenCalled();
+  });
+  it('reports login through the existing browser profile', async () => {
+    vi.mocked(getOwaToken).mockResolvedValue(null);
+    vi.mocked(browserLogin).mockResolvedValue({ method: 'existing-browser', upn: 'sam@example.test' });
+    const p = JSON.parse(text(await tools.get('outlook_login')!.handler({})));
+    expect(p.success).toBe(true);
+    expect(p.message).toContain('existing browser profile');
   });
   it('no token -> token-cache message, writes stderr', async () => {
     vi.mocked(getOwaToken).mockResolvedValue(null);
@@ -63,7 +75,7 @@ describe('outlook_login', () => {
     vi.mocked(browserLogin).mockResolvedValue({ method: 'headed-browser', upn: 'f@g.com' } as any);
     const p = JSON.parse(text(await tools.get('outlook_login')!.handler({ force_new: true })));
     expect(getOwaToken).not.toHaveBeenCalled();
-    expect(browserLogin).toHaveBeenCalledWith(true);
+    expect(browserLogin).toHaveBeenCalledWith(true, undefined);
     expect(p.success).toBe(true);
   });
   it('login failure -> success false', async () => {
@@ -73,6 +85,17 @@ describe('outlook_login', () => {
     const p = JSON.parse(text(await tools.get('outlook_login')!.handler({})));
     expect(p.success).toBe(false);
     expect(p.message).toContain('Login failed');
+  });
+
+  it('does not restart login if logout occurs during the initial token check', async () => {
+    vi.mocked(getOwaToken).mockImplementationOnce(async () => {
+      vi.mocked(getSessionGeneration).mockReturnValue('logged-out-session');
+      return null;
+    });
+    const p = JSON.parse(text(await tools.get('outlook_login')!.handler({})));
+    expect(p.success).toBe(false);
+    expect(p.message).toContain('cancelled');
+    expect(browserLogin).not.toHaveBeenCalled();
   });
 });
 

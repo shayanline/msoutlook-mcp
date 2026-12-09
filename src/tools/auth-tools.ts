@@ -4,16 +4,13 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { browserLogin, getAuthStatus, clearSession, getOwaToken, hasSessionState, isSessionLikelyExpired } from '../auth/index.js';
-
-/** Minimum minutes remaining before we consider the token "still valid" (skip re-login). */
-const TOKEN_VALID_THRESHOLD_MINUTES = 10;
+import { browserLogin, getAuthStatus, clearSession, getOwaToken, hasSessionState, isSessionLikelyExpired, getSessionGeneration } from '../auth/index.js';
 
 export function registerAuthTools(server: McpServer): void {
   // ── outlook_login ────────────────────────────────────────────────────────
   server.tool(
     'outlook_login',
-    'Sign in to Outlook Web. Tries silently first (no browser); opens a browser only when the session has expired. Set force_new: true to force a full re-login.',
+    'Sign in to Outlook Web. Reuses the running default browser profile when remote debugging is available, otherwise uses the saved MCP browser profile. Set force_new: true for a fresh login in the separate MCP browser profile.',
     {
       force_new: z.boolean().optional().describe(
         'Force a full re-login even if a session exists — clears the saved session first. Default: false.',
@@ -21,6 +18,7 @@ export function registerAuthTools(server: McpServer): void {
     },
     async ({ force_new }) => {
       const forceNew = force_new ?? false;
+      const generation = forceNew ? undefined : getSessionGeneration();
 
       // Fast path: valid token and not forcing re-login
       if (!forceNew) {
@@ -29,7 +27,7 @@ export function registerAuthTools(server: McpServer): void {
           const status = getAuthStatus();
           const mins = status.owaTokenMinutesRemaining ?? 0;
 
-          if (mins >= TOKEN_VALID_THRESHOLD_MINUTES) {
+          if (status.authenticated && mins > 0) {
             return {
               content: [{
                 type: 'text',
@@ -47,15 +45,23 @@ export function registerAuthTools(server: McpServer): void {
           }
         }
       }
+      if (!forceNew && getSessionGeneration() !== generation) {
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({ success: false, message: 'Login cancelled because the saved session changed.' }),
+          }],
+        };
+      }
 
-      // Need to open a browser — warn the user not to close it
+      // Login may reuse the user's browser or open a separate MCP window.
       if (!forceNew) {
         process.stderr.write(
-          '[msoutlook-mcp] Opening browser. Do NOT close the window — it closes automatically once signed in.\n',
+          '[msoutlook-mcp] Connecting to Outlook. Approve browser access if prompted. The login tab or MCP window closes automatically. Your existing browser stays open.\n',
         );
       }
 
-      const result = await browserLogin(forceNew);
+      const result = await browserLogin(forceNew, generation);
 
       if (!result) {
         return {
@@ -63,7 +69,7 @@ export function registerAuthTools(server: McpServer): void {
             type: 'text',
             text: JSON.stringify({
               success: false,
-              message: 'Login failed. If you closed the browser window manually, run outlook_login again and wait for it to close on its own.',
+              message: 'Login failed. Run outlook_login again, approve browser access if prompted, and leave the login tab or MCP window open until login finishes.',
             }, null, 2),
           }],
         };
@@ -72,6 +78,7 @@ export function registerAuthTools(server: McpServer): void {
       // Return path-specific message (mirrors msteams-mcp)
       const messages: Record<typeof result.method, string> = {
         'token-cache':    'Already authenticated. Token valid.',
+        'existing-browser': 'Login completed using your existing browser profile. Session has been saved.',
         'headless-sso':   'Login completed silently via SSO. Session has been saved.',
         'headed-browser': 'Login completed successfully. Session has been saved.',
       };
