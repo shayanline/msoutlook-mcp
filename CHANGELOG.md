@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- Named HTML email signatures now include Outlook's signature marker so selecting the signature in Outlook on the web replaces the existing copy instead of adding a duplicate. See [issue #11](https://github.com/shayanline/msoutlook-mcp/issues/11).
+
 ## [0.6.0] - 2026-10-19
 
 ### Added

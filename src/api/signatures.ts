@@ -11,6 +11,19 @@ interface CloudSetting {
   secondaryKey?: string;
 }
 
+function wrapSignature(html: string, name: string): string {
+  const escapedName = name
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/'/g, '&#39;');
+  const flatHtml = html.replace(/>\s+</g, '><').replace(/\s*\r?\n\s*/g, ' ').trim();
+
+  // Outlook uses this named block to recognize and replace an existing signature.
+  return `<div id="Signature" data-signature-name="${escapedName}" class="elementToProof"><div><br></div>${flatHtml}</div>`;
+}
+
 export async function applyOutlookSignature(
   body: string,
   kind: SignatureKind,
@@ -37,10 +50,14 @@ export async function applyOutlookSignature(
       );
       signature = signatures.find(setting => setting.secondaryKey === formatKey)?.value;
     }
-    if (!signature || content.includes(signature)) return content;
-    if (!content) return signature;
+    if (!signature) return content;
+    const formattedSignature = format === 'HTML' && defaultName
+      ? wrapSignature(signature, defaultName)
+      : signature;
+    if (content.includes(signature) || content.includes(formattedSignature)) return content;
+    if (!content) return formattedSignature;
 
-    return `${content}${format === 'HTML' ? '<br><br>' : '\n\n'}${signature}`;
+    return `${content}${format === 'HTML' ? '<br><br>' : '\n\n'}${formattedSignature}`;
   } catch (error) {
     logger.warn('Could not load Outlook signature', error instanceof Error ? error.message : String(error));
     return content;
