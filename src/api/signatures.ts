@@ -18,10 +18,26 @@ function wrapSignature(html: string, name: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/'/g, '&#39;');
-  const flatHtml = html.replace(/>\s+</g, '><').replace(/\s*\r?\n\s*/g, ' ').trim();
-
   // Outlook uses this named block to recognize and replace an existing signature.
-  return `<div id="Signature" data-signature-name="${escapedName}" class="elementToProof"><div><br></div>${flatHtml}</div>`;
+  return `<div id="Signature" data-signature-name="${escapedName}" class="elementToProof"><div><br></div>${html}</div>`;
+}
+
+function hasOutlookSignature(body: string): boolean {
+  // Skip comments and tokenize attributes so quoted marker examples do not match.
+  const tags = body.matchAll(/<!--[\s\S]*?-->|<div\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>/gi);
+  for (const [, attributes] of tags) {
+    if (!attributes) continue;
+    const values = new Map(
+      Array.from(
+        attributes.matchAll(/([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g),
+        ([, name, doubleQuoted, singleQuoted, unquoted]) => [
+          name.toLowerCase(), doubleQuoted ?? singleQuoted ?? unquoted,
+        ],
+      ),
+    );
+    if (values.get('id') === 'Signature' && values.has('data-signature-name')) return true;
+  }
+  return false;
 }
 
 export async function applyOutlookSignature(
@@ -29,7 +45,7 @@ export async function applyOutlookSignature(
   kind: SignatureKind,
   format: SignatureFormat,
 ): Promise<string> {
-  const content = format === 'HTML' ? toHtmlBody(body) : body;
+  if (format === 'HTML' && hasOutlookSignature(body)) return body;
 
   try {
     const defaults = await owaCloudSettingsGet<CloudSetting[]>('/settings/', {
@@ -50,16 +66,17 @@ export async function applyOutlookSignature(
       );
       signature = signatures.find(setting => setting.secondaryKey === formatKey)?.value;
     }
-    if (!signature) return content;
+    if (!signature || body.includes(signature)) return body;
+    // The mail API formats unsigned bodies. Convert here only when appending HTML.
+    const content = format === 'HTML' ? toHtmlBody(body) : body;
     const formattedSignature = format === 'HTML' && defaultName
       ? wrapSignature(signature, defaultName)
       : signature;
-    if (content.includes(signature) || content.includes(formattedSignature)) return content;
     if (!content) return formattedSignature;
 
     return `${content}${format === 'HTML' ? '<br><br>' : '\n\n'}${formattedSignature}`;
   } catch (error) {
     logger.warn('Could not load Outlook signature', error instanceof Error ? error.message : String(error));
-    return content;
+    return body;
   }
 }
