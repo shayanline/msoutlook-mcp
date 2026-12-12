@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
 ### Fixed
 - Named HTML email signatures now include Outlook's signature marker so selecting the signature in Outlook on the web replaces the existing copy instead of adding a duplicate. See [issue #11](https://github.com/shayanline/msoutlook-mcp/issues/11).
 - Stored signature HTML keeps its original whitespace so spaces between names and formatted line breaks are preserved.
@@ -71,7 +73,8 @@ All notable changes to this project are documented here. The format is based on
 
 See the [GitHub releases](https://github.com/shayanline/msoutlook-mcp/releases) for earlier history.
 
-[Unreleased]: https://github.com/shayanline/msoutlook-mcp/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/shayanline/msoutlook-mcp/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/shayanline/msoutlook-mcp/compare/v0.7.0...v0.7.1
 [0.6.0]: https://github.com/shayanline/msoutlook-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/shayanline/msoutlook-mcp/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/shayanline/msoutlook-mcp/compare/v0.4.1...v0.4.2
